@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.20.3] - 2026-12-19
 
 ### Added
 
@@ -24,6 +24,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   created (summing the existing payloads once) by the first `MaxBytes` trim
   rather than by a schema migration. `EventStoreTrimmer` implementations that
   cannot apply a rule must fail rather than ignore it.
+
+### Changed
+
+- Publish `0.20.3` as one shared release across the core, SQLite, Durable
+  Streams, and OpenTelemetry modules, and align nested-module and example
+  dependency pins with it.
 
 ## [0.20.2] - 2026-10-22
 
@@ -1081,6 +1087,7 @@ Initial release of ebu (Event BUs) - a lightweight, type-safe event bus for Go.
 - `ClearAll`: Remove all handlers
 - `WaitAsync`: Wait for async handlers to complete
 
+[0.20.3]: https://github.com/jilio/ebu/compare/v0.20.2...v0.20.3
 [0.20.2]: https://github.com/jilio/ebu/compare/v0.20.1...v0.20.2
 [0.20.1]: https://github.com/jilio/ebu/compare/v0.20.0...v0.20.1
 [0.20.0]: https://github.com/jilio/ebu/compare/v0.19.0...v0.20.0
