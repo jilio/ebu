@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `RetentionPolicy.MaxBytes` bounds a log by the total size of its events'
+  `Data` payloads: `Trim` keeps the newest events whose payloads total at most
+  N bytes and removes the older prefix, recording the boundary like `OlderThan`
+  and `MaxEvents` (readers behind it get `ErrOffsetTrimmed`). An event's size
+  is `len(Event.Data)`; envelope fields, metadata and store overhead are not
+  counted. The rule stops at the first event that does not fit, so an event
+  larger than the limit is removed even when it is the newest. It combines
+  with the other rules like they combine with each other (the strictest prefix
+  rule wins, then the partition cap applies). `Validate` rejects a negative
+  limit. `MemoryStore` and the SQLite store implement it, and both read only
+  the events they remove: `MemoryStore` keeps a running total, and the SQLite
+  store keeps the total in an `ebu_data_bytes` table maintained by triggers,
+  created (summing the existing payloads once) by the first `MaxBytes` trim
+  rather than by a schema migration. `EventStoreTrimmer` implementations that
+  cannot apply a rule must fail rather than ignore it.
+
 ## [0.20.2] - 2026-10-22
 
 ### Added

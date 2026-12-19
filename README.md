@@ -336,6 +336,7 @@ keeping offsets stable. Every rule is optional; ebu applies no default policy:
 result, err := store.Trim(ctx, eventbus.RetentionPolicy{
     OlderThan:       time.Now().Add(-retention), // age
     MaxEvents:       100_000,                    // total count
+    MaxBytes:        1 << 30,                    // total size of event Data
     PartitionKey:    "stream",                   // Metadata key set via ContextWithMetadata
     MaxPerPartition: 1_000,                      // count per partition
 })

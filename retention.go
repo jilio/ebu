@@ -51,10 +51,10 @@ func (e *OffsetTrimmedError) Unwrap() []error {
 // is optional; a zero policy removes nothing. Offsets of retained events never
 // change and are never reused.
 //
-// Through, OlderThan and MaxEvents remove a prefix of the log. The store
-// records how far its prefix has been trimmed, and reading from an older
-// concrete offset fails with ErrOffsetTrimmed instead of silently skipping the
-// removed events. Reading from OffsetOldest is never an error: it starts at
+// Through, OlderThan, MaxEvents and MaxBytes remove a prefix of the log. The
+// store records how far its prefix has been trimmed, and reading from an
+// older concrete offset fails with ErrOffsetTrimmed instead of silently
+// skipping the removed events. Reading from OffsetOldest is never an error: it starts at
 // the oldest retained event.
 //
 // MaxPerPartition instead removes events from inside the log, like key-based
@@ -81,6 +81,18 @@ type RetentionPolicy struct {
 	// the rule.
 	MaxEvents int
 
+	// MaxBytes keeps the newest events whose total size is at most this many
+	// bytes and removes every older event. An event's size is the length in
+	// bytes of its Data payload, len(Event.Data), exactly as appended: the
+	// type, ID, origin, metadata, timestamp and the store's own per-event
+	// overhead are not counted, so a store's footprint exceeds MaxBytes by
+	// that overhead (combine with MaxEvents to bound it). The rule stops at
+	// the first event, counting back from the newest, that would exceed the
+	// limit, so it never skips an event to fit a smaller older one; an event
+	// larger than MaxBytes is removed even when it is the newest, which can
+	// empty the log. Zero disables the rule.
+	MaxBytes int64
+
 	// PartitionKey names the event Metadata key whose value partitions the
 	// log for MaxPerPartition. Events without the key, or with an empty
 	// value, form one partition with the empty value.
@@ -98,6 +110,8 @@ func (p RetentionPolicy) Validate() error {
 		return fmt.Errorf("eventbus: retention Through cannot be the symbolic offset %q", OffsetNewest)
 	case p.MaxEvents < 0:
 		return fmt.Errorf("eventbus: retention MaxEvents must not be negative, got %d", p.MaxEvents)
+	case p.MaxBytes < 0:
+		return fmt.Errorf("eventbus: retention MaxBytes must not be negative, got %d", p.MaxBytes)
 	case p.MaxPerPartition < 0:
 		return fmt.Errorf("eventbus: retention MaxPerPartition must not be negative, got %d", p.MaxPerPartition)
 	case p.MaxPerPartition > 0 && p.PartitionKey == "":
@@ -120,11 +134,13 @@ type TrimResult struct {
 
 // EventStoreTrimmer is an optional capability for stores that can enforce a
 // RetentionPolicy while keeping offsets stable: it bounds a log by offset,
-// age, total count and per-partition count, and gives readers whose position
-// fell behind the trimmed prefix a clear ErrOffsetTrimmed signal (see
-// RetentionPolicy). Implementations must treat a zero policy as a query: it
-// removes nothing and reports the current TrimmedThrough, and callers rely on
-// that to read the boundary.
+// age, total count, total payload size and per-partition count, and gives
+// readers whose position fell behind the trimmed prefix a clear
+// ErrOffsetTrimmed signal (see RetentionPolicy). Implementations must treat a
+// zero policy as a query: it removes nothing and reports the current
+// TrimmedThrough, and callers rely on that to read the boundary. An
+// implementation that cannot apply a rule of the policy must fail the call
+// without removing anything, never ignore the rule.
 //
 // Retention never consults subscriptions or snapshots. Trimming past a
 // checkpoint that a reader still needs makes that reader fail with
