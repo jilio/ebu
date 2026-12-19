@@ -1407,7 +1407,10 @@ type MemoryStore struct {
 	// trimmedThrough is the offset of the newest event a prefix retention
 	// rule removed (see Trim), or OffsetOldest.
 	trimmedThrough Offset
-	mu             sync.RWMutex
+	// dataBytes is the total len(Data) of the retained events, kept current
+	// so that MaxBytes visits only the events it removes.
+	dataBytes int64
+	mu        sync.RWMutex
 }
 
 // Ensure MemoryStore implements all required interfaces
@@ -1456,6 +1459,7 @@ func (m *MemoryStore) Append(ctx context.Context, event *Event) (Offset, error) 
 		Timestamp: event.Timestamp,
 	}
 	m.events = append(m.events, stored)
+	m.dataBytes += int64(len(stored.Data))
 	return offset, nil
 }
 
@@ -1615,8 +1619,10 @@ func (m *MemoryStore) ReadStream(ctx context.Context, from Offset) iter.Seq2[*St
 
 // Trim implements EventStoreTrimmer. Offsets of retained events are unchanged
 // and offsets are never reused. Reads from concrete offsets older than the
-// newest event removed by a prefix rule (Through, OlderThan, MaxEvents) fail
-// with ErrOffsetTrimmed; MaxPerPartition removals are not reported to readers.
+// newest event removed by a prefix rule (Through, OlderThan, MaxEvents,
+// MaxBytes) fail with ErrOffsetTrimmed; MaxPerPartition removals are not
+// reported to readers. MaxBytes keeps a running total of the retained payload
+// sizes and visits only the events it removes.
 func (m *MemoryStore) Trim(ctx context.Context, policy RetentionPolicy) (TrimResult, error) {
 	if err := policy.Validate(); err != nil {
 		return TrimResult{}, err
@@ -1647,11 +1653,22 @@ func (m *MemoryStore) Trim(ctx context.Context, policy RetentionPolicy) (TrimRes
 	if policy.MaxEvents > 0 {
 		cut = max(cut, len(m.events)-policy.MaxEvents)
 	}
+	if policy.MaxBytes > 0 {
+		over, remaining := 0, m.dataBytes
+		for over < len(m.events) && remaining > policy.MaxBytes {
+			remaining -= int64(len(m.events[over].Data))
+			over++
+		}
+		cut = max(cut, over)
+	}
 
 	var deleted int64
 	if cut > 0 {
 		m.trimmedThrough = m.events[cut-1].Offset
 		deleted = int64(cut)
+		for _, event := range m.events[:cut] {
+			m.dataBytes -= int64(len(event.Data))
+		}
 		m.events = append([]*StoredEvent(nil), m.events[cut:]...)
 	}
 
@@ -1672,6 +1689,8 @@ func (m *MemoryStore) Trim(ctx context.Context, policy RetentionPolicy) (TrimRes
 			for i, event := range m.events {
 				if keep[i] {
 					retained = append(retained, event)
+				} else {
+					m.dataBytes -= int64(len(event.Data))
 				}
 			}
 			deleted += int64(len(m.events) - kept)

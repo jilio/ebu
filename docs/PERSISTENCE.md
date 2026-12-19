@@ -526,6 +526,7 @@ replication positions stay valid:
 result, err := store.Trim(ctx, eventbus.RetentionPolicy{
     OlderThan:       time.Now().Add(-retention), // age
     MaxEvents:       1_000_000,                  // total count
+    MaxBytes:        10 << 30,                   // total size of event Data
     PartitionKey:    "stream",                   // an event Metadata key
     MaxPerPartition: 10_000,                     // count per partition
 })
@@ -541,9 +542,10 @@ choice.
 | `Through` | every event at or before an offset | gets `ErrOffsetTrimmed` |
 | `OlderThan` | the oldest events, in log order, with a `Timestamp` before the cutoff; stops at the first event that is not older, so clock skew never punches holes | gets `ErrOffsetTrimmed` |
 | `MaxEvents` | all but the newest N events | gets `ErrOffsetTrimmed` |
+| `MaxBytes` | all but the newest events whose `Data` payloads total at most N bytes; stops at the first event that does not fit, so an event larger than N is removed even when it is the newest | gets `ErrOffsetTrimmed` |
 | `MaxPerPartition` | all but the newest N events of each `Metadata[PartitionKey]` value (events without the key form one partition) | is not told: like key-based log compaction, it observes only what remains |
 
-The first three rules remove a *prefix*; the store records the newest event they
+The first four rules remove a *prefix*; the store records the newest event they
 removed (`TrimResult.TrimmedThrough`). `Read`, `ReadStream` (and with Durable
 Streams, `Tail`) from an older concrete offset then fail with a clear gap
 signal instead of silently skipping events:
@@ -582,9 +584,22 @@ ctx = eventbus.ContextWithMetadata(ctx, map[string]string{"stream": streamID})
 eventbus.PublishContext(bus, ctx, event)
 ```
 
+`MaxBytes` counts an event's size as the length in bytes of its `Data`
+payload, exactly as appended. The type, ID, origin, metadata, timestamp and the
+store's own per-event overhead are not counted, so the store's footprint
+exceeds the limit by that overhead; combine it with `MaxEvents` to bound both.
+
 In SQLite, `Through` is an indexed lookup, `OlderThan` scans only the events
-it removes (plus one), `MaxEvents` steps over the N newest events, and
-`MaxPerPartition` scans the retained log once. A `Trim` runs in one write
+it removes (plus one), `MaxEvents` steps over the N newest events, `MaxBytes`
+reads the size of only the events it removes (plus one), and
+`MaxPerPartition` scans the retained log once. `MaxBytes` keeps the total
+payload size in an `ebu_data_bytes` table that triggers update on every
+insert, delete and payload update, so it never sums the log. The first
+`MaxBytes` trim on a database creates that table and its triggers and sums the
+existing payloads once, reading their lengths from SQLite's record headers
+without loading the payloads; databases that never trim by size are unchanged.
+Once installed, every append also updates that one-row total, and earlier
+releases that append to the same file keep it current through the triggers. A `Trim` runs in one write
 transaction and delays appends to the same file while it runs, so a first
 `OlderThan` pass over a large backlog, or a partition pass over a large log,
 belongs in a quiet period (or can be split by trimming `Through` stepwise).

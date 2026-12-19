@@ -54,6 +54,44 @@ const (
 		)`
 )
 
+// The ebu_data_bytes table holds the total size of the Data payloads in the
+// events table, so MaxBytes reads only the events it removes instead of
+// summing the whole log. Like ebu_retention, it is created by the first Trim
+// that needs it rather than by a schema migration: databases that never use
+// MaxBytes are unchanged. Installing it sums the existing rows once and adds
+// triggers that keep the total current on every insert, delete and payload
+// update, whichever code path (or release) writes the events table.
+//
+// A payload's size is its length in bytes: octet_length here and
+// length(CAST(... AS BLOB)) in the triggers agree for BLOB and UTF-8 TEXT
+// values. The scans use octet_length, which SQLite answers from the record
+// header without reading a payload's overflow pages; the triggers use the
+// CAST form, which every SQLite version understands, so a release built on an
+// older SQLite can still append to the file.
+const (
+	createDataBytesTable = `
+		CREATE TABLE IF NOT EXISTS ebu_data_bytes (
+			id    INTEGER PRIMARY KEY CHECK (id = 1),
+			bytes INTEGER NOT NULL
+		)`
+
+	selectDataBytes = `SELECT bytes FROM ebu_data_bytes WHERE id = 1`
+
+	installDataBytes = `
+		INSERT INTO ebu_data_bytes (id, bytes) SELECT 1, COALESCE(SUM(octet_length(data)), 0) FROM events;
+		CREATE TRIGGER IF NOT EXISTS ebu_data_bytes_insert AFTER INSERT ON events BEGIN
+			UPDATE ebu_data_bytes SET bytes = bytes + length(CAST(NEW.data AS BLOB)) WHERE id = 1;
+		END;
+		CREATE TRIGGER IF NOT EXISTS ebu_data_bytes_delete AFTER DELETE ON events BEGIN
+			UPDATE ebu_data_bytes SET bytes = bytes - length(CAST(OLD.data AS BLOB)) WHERE id = 1;
+		END;
+		CREATE TRIGGER IF NOT EXISTS ebu_data_bytes_update AFTER UPDATE OF data ON events BEGIN
+			UPDATE ebu_data_bytes SET bytes = bytes - length(CAST(OLD.data AS BLOB)) + length(CAST(NEW.data AS BLOB)) WHERE id = 1;
+		END`
+
+	updateDataBytes = `UPDATE ebu_data_bytes SET bytes = ? WHERE id = 1`
+)
+
 var _ eventbus.EventStoreTrimmer = (*SQLiteStore)(nil)
 
 // Trim implements eventbus.EventStoreTrimmer in one write transaction. A zero
@@ -62,12 +100,19 @@ var _ eventbus.EventStoreTrimmer = (*SQLiteStore)(nil)
 //
 // Positions are AUTOINCREMENT keys, so retained offsets never change and
 // removed offsets are never reused. The prefix rules (Through, OlderThan,
-// MaxEvents) record the newest position they removed; Read and ReadStream
-// from an older concrete offset then fail with *eventbus.OffsetTrimmedError.
+// MaxEvents, MaxBytes) record the newest position they removed; Read and
+// ReadStream from an older concrete offset then fail with
+// *eventbus.OffsetTrimmedError.
 // MaxPerPartition partitions by an event metadata key with key-based
 // compaction semantics: used alone it can remove the oldest events without
 // moving the boundary, so readers are not told. It scans the retained log
 // once per call; run it periodically rather than per append.
+//
+// MaxBytes reads only the events it removes (plus one): the total payload size
+// is kept in a table maintained by triggers (see ebu_data_bytes). The first
+// MaxBytes Trim on a database installs it, summing the payload lengths of the
+// existing events once from their record headers; from then on every append
+// pays one extra single-row update.
 //
 // The write transaction lasts for the whole call: a first OlderThan run over
 // a large backlog, or a partition pass over a large log, delays concurrent
@@ -146,6 +191,13 @@ func trimInTx(ctx context.Context, tx *sql.Tx, policy eventbus.RetentionPolicy, 
 		}
 		cut = max(cut, position)
 	}
+	if policy.MaxBytes > 0 {
+		position, err := sizeBoundary(ctx, tx, policy.MaxBytes)
+		if err != nil {
+			return 0, 0, err
+		}
+		cut = max(cut, position)
+	}
 
 	if cut > 0 {
 		// The boundary is the newest event actually removed, never a
@@ -189,6 +241,66 @@ func optionalInt64(ctx context.Context, tx *sql.Tx, query string, args ...any) (
 		return 0, nil
 	}
 	return value, err
+}
+
+// sizeBoundary returns the position of the newest event MaxBytes removes, or
+// 0 when the newest events within limit are the whole log. It installs the
+// payload size total on first use.
+func sizeBoundary(ctx context.Context, tx *sql.Tx, limit int64) (int64, error) {
+	if _, err := tx.ExecContext(ctx, createDataBytesTable); err != nil {
+		return 0, fmt.Errorf("sqlite: trim: create size table: %w", err)
+	}
+	var total int64
+	err := tx.QueryRowContext(ctx, selectDataBytes).Scan(&total)
+	if errors.Is(err, sql.ErrNoRows) {
+		if _, err := tx.ExecContext(ctx, installDataBytes); err != nil {
+			return 0, fmt.Errorf("sqlite: trim: install size total: %w", err)
+		}
+		err = tx.QueryRowContext(ctx, selectDataBytes).Scan(&total)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("sqlite: trim: read size total: %w", err)
+	}
+	position, remaining, err := oldestOverLimit(ctx, tx, total, limit)
+	if err != nil || remaining <= limit {
+		return position, err
+	}
+	// The scan ran out of events with more than limit bytes still counted:
+	// the recorded total exceeds the log (the triggers were bypassed). The
+	// scan read every event, so the true total is known; record it and
+	// decide again instead of trusting the stale figure.
+	if _, err := tx.ExecContext(ctx, updateDataBytes, total-remaining); err != nil {
+		return 0, fmt.Errorf("sqlite: trim: repair size total: %w", err)
+	}
+	position, _, err = oldestOverLimit(ctx, tx, total-remaining, limit)
+	return position, err
+}
+
+// oldestOverLimit walks the log from its oldest event, subtracting each
+// payload's size from total, until at most limit bytes remain. It returns the
+// last position walked (0: none) and the bytes still counted; those exceed
+// limit only when the log ended first.
+func oldestOverLimit(ctx context.Context, tx *sql.Tx, total, limit int64) (position, remaining int64, err error) {
+	remaining = total
+	if remaining <= limit {
+		return 0, remaining, nil
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT position, octet_length(data) FROM events ORDER BY position")
+	if err != nil {
+		return 0, 0, fmt.Errorf("sqlite: trim: scan sizes: %w", err)
+	}
+	defer rows.Close()
+	for remaining > limit && rows.Next() {
+		var size int64
+		if err := rows.Scan(&position, &size); err != nil {
+			return 0, 0, fmt.Errorf("sqlite: trim: scan size: %w", err)
+		}
+		remaining -= size
+	}
+	if err := rows.Err(); err != nil {
+		return 0, 0, fmt.Errorf("sqlite: trim: scan sizes: %w", err)
+	}
+	return position, remaining, nil
 }
 
 // firstNotOlder returns the position of the first event, in log order, whose

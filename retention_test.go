@@ -77,11 +77,12 @@ func TestRetentionPolicyValidate(t *testing.T) {
 		want   string
 	}{
 		{RetentionPolicy{}, ""},
-		{RetentionPolicy{Through: "x", OlderThan: retentionEpoch, MaxEvents: 3, PartitionKey: "p", MaxPerPartition: 2}, ""},
+		{RetentionPolicy{Through: "x", OlderThan: retentionEpoch, MaxEvents: 3, MaxBytes: 10, PartitionKey: "p", MaxPerPartition: 2}, ""},
 		{RetentionPolicy{PartitionKey: "p"}, ""},
 		{RetentionPolicy{Through: OffsetNewest}, "symbolic"},
 		{RetentionPolicy{MaxEvents: -1}, "MaxEvents must not be negative"},
 		{RetentionPolicy{MaxPerPartition: -1, PartitionKey: "p"}, "MaxPerPartition must not be negative"},
+		{RetentionPolicy{MaxBytes: -1}, "MaxBytes must not be negative"},
 		{RetentionPolicy{MaxPerPartition: 1}, "requires PartitionKey"},
 	} {
 		err := tc.policy.Validate()
@@ -326,7 +327,7 @@ func TestMemoryStoreTrimConcurrentWithAppendAndRead(t *testing.T) {
 				return
 			default:
 			}
-			_, _ = store.Trim(ctx, RetentionPolicy{MaxEvents: 50, PartitionKey: "p", MaxPerPartition: 10})
+			_, _ = store.Trim(ctx, RetentionPolicy{MaxEvents: 50, MaxBytes: 40, PartitionKey: "p", MaxPerPartition: 10})
 		}
 	}()
 	go func() {
@@ -401,5 +402,125 @@ func TestMemoryStoreNewestAfterTrimmingEverything(t *testing.T) {
 	}
 	if _, _, err := store.Read(ctx, tail, 0); !errors.Is(err, ErrOffsetTrimmed) {
 		t.Fatalf("Read from the checkpoint = %v, want ErrOffsetTrimmed", err)
+	}
+}
+
+// retentionSizes are the Data lengths of the events appendSizedEvents writes.
+var retentionSizes = []int{5, 1, 3, 4, 2}
+
+// appendSizedEvents appends one event per size, stamped one minute apart,
+// whose Data is that many bytes long. Every third event (from the first) is
+// in partition "a", the others in "b".
+func appendSizedEvents(t *testing.T, store *MemoryStore, sizes []int) []Offset {
+	t.Helper()
+	offsets := make([]Offset, len(sizes))
+	for i, size := range sizes {
+		partition := "b"
+		if i%3 == 0 {
+			partition = "a"
+		}
+		offset, err := store.Append(context.Background(), &Event{
+			ID: fmt.Sprintf("e%d", i+1), Type: "t", Data: json.RawMessage(strings.Repeat("1", size)),
+			Timestamp: retentionEpoch.Add(time.Duration(i) * time.Minute), Metadata: map[string]string{"p": partition},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		offsets[i] = offset
+	}
+	return offsets
+}
+
+func TestMemoryStoreTrimMaxBytes(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		policy  RetentionPolicy
+		through int // 1-based ID of the newest removed event; 0 = none
+	}{
+		{"exactly the log size", RetentionPolicy{MaxBytes: 15}, 0},
+		{"above the log size", RetentionPolicy{MaxBytes: 1 << 62}, 0},
+		{"one byte short", RetentionPolicy{MaxBytes: 14}, 1},
+		{"exactly the newest two", RetentionPolicy{MaxBytes: 6}, 3},
+		{"exactly the newest three", RetentionPolicy{MaxBytes: 9}, 2},
+		// e4+e5 = 6 bytes; e3 (3) does not fit in 8, and the smaller, older
+		// e2 (1) is not kept to fill the room: the rule removes a prefix.
+		{"stops at the first event over the limit", RetentionPolicy{MaxBytes: 8}, 3},
+		{"newest event larger than the limit", RetentionPolicy{MaxBytes: 1}, 5},
+		{"max events is stricter", RetentionPolicy{MaxBytes: 14, MaxEvents: 2}, 3},
+		{"max bytes is stricter than max events", RetentionPolicy{MaxBytes: 6, MaxEvents: 4}, 3},
+		{"older than is stricter", RetentionPolicy{MaxBytes: 14, OlderThan: retentionEpoch.Add(90 * time.Second)}, 2},
+		{"max bytes is stricter than older than", RetentionPolicy{MaxBytes: 2, OlderThan: retentionEpoch.Add(90 * time.Second)}, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := NewMemoryStore()
+			offsets := appendSizedEvents(t, store, retentionSizes)
+			result, err := store.Trim(ctx, tc.policy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantThrough := OffsetOldest
+			if tc.through > 0 {
+				wantThrough = offsets[tc.through-1]
+			}
+			if result.Deleted != int64(tc.through) || result.TrimmedThrough != wantThrough {
+				t.Fatalf("Trim = %+v, want deleted %d through %q", result, tc.through, wantThrough)
+			}
+			var want []string
+			for i := tc.through + 1; i <= len(offsets); i++ {
+				want = append(want, fmt.Sprintf("e%d", i))
+			}
+			if got := retainedIDs(t, store); got != strings.Join(want, ",") {
+				t.Fatalf("retained %q, want %q", got, strings.Join(want, ","))
+			}
+			if tc.through == 0 {
+				return
+			}
+			// A prefix rule: a reader behind it is told where to resume.
+			if tc.through > 1 {
+				var trimmed *OffsetTrimmedError
+				if _, _, err := store.Read(ctx, offsets[0], 0); !errors.As(err, &trimmed) || trimmed.ResumeFrom != wantThrough {
+					t.Fatalf("Read behind the boundary = %v", err)
+				}
+			}
+			events, _, err := store.Read(ctx, wantThrough, 0)
+			if err != nil || len(events) != len(want) {
+				t.Fatalf("Read from the boundary = %d events, %v", len(events), err)
+			}
+		})
+	}
+}
+
+func TestMemoryStoreTrimMaxBytesTracksEveryRemoval(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	if result, err := store.Trim(ctx, RetentionPolicy{MaxBytes: 1}); err != nil || result.Deleted != 0 || result.TrimmedThrough != OffsetOldest {
+		t.Fatalf("Trim on an empty log = %+v, %v", result, err)
+	}
+	appendSizedEvents(t, store, retentionSizes)
+	// The partition cap removes e1, e2 and e3 (9 bytes) and keeps e4 and e5;
+	// MaxBytes then counts only what remains: 4+2 = 6.
+	if result, err := store.Trim(ctx, RetentionPolicy{PartitionKey: "p", MaxPerPartition: 1}); err != nil || result.Deleted != 3 {
+		t.Fatalf("partition Trim = %+v, %v", result, err)
+	}
+	if got := retainedIDs(t, store); got != "e4,e5" {
+		t.Fatalf("retained %q", got)
+	}
+	if result, err := store.Trim(ctx, RetentionPolicy{MaxBytes: 6}); err != nil || result.Deleted != 0 {
+		t.Fatalf("Trim within the limit = %+v, %v", result, err)
+	}
+	// Prefix removals by other rules are subtracted too.
+	more := appendSizedEvents(t, store, []int{3, 3})
+	if _, err := store.Trim(ctx, RetentionPolicy{Through: more[0]}); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := store.Trim(ctx, RetentionPolicy{MaxBytes: 3}); err != nil || result.Deleted != 0 || retainedIDs(t, store) != "e2" {
+		t.Fatalf("Trim = %+v, %v, retained %q", result, err, retainedIDs(t, store))
+	}
+	if result, err := store.Trim(ctx, RetentionPolicy{MaxBytes: 2}); err != nil || result.Deleted != 1 || result.TrimmedThrough != more[1] {
+		t.Fatalf("Trim everything = %+v, %v", result, err)
+	}
+	if store.dataBytes != 0 {
+		t.Fatalf("size total after removing everything = %d", store.dataBytes)
 	}
 }
